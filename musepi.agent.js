@@ -24,6 +24,12 @@ export const agent = {
 	},
 	prefix: "magpie/",
 	ua: ["musepi"],
+	library: {
+		instructions: "~/.musepi/agent/AGENTS.md",
+		mcp: "~/.musepi/agent/mcp.json",
+		mcpFormat: "omp",
+		skills: "~/.musepi/agent/skills",
+	},
 	// Gives the row magpie's effort field. MusePi keeps its own thinking
 	// level per session (including its `auto`), so this is magpie asking the
 	// gateway for a level on the way out — it writes nothing to MusePi's files
@@ -60,9 +66,14 @@ function toCost(pricing) {
 	};
 }
 
+const NON_CHAT_KINDS = new Set(["image", "video", "decision"]);
+const NON_CHAT_APIS = new Set(["openai-images", "openai-videos", "openai-decisions", "system-one"]);
+
 /** The API MusePi should ask a model on, from the endpoints magpie relays. */
 function apiFor(endpoints) {
 	const list = Array.isArray(endpoints) ? endpoints : [];
+	// Native Gemini route keeps thought signatures and Gemini-specific parameters.
+	if (list.some(e => typeof e === "string" && e.startsWith("/v1beta/models"))) return "google-generative-ai";
 	// Messages keeps a Claude model's thinking signatures between tool turns;
 	// Chat has nowhere to put them.
 	if (list.includes("/v1/messages")) return "anthropic-messages";
@@ -70,8 +81,23 @@ function apiFor(endpoints) {
 	return "openai-completions";
 }
 
+/** Pick the decision wire protocol from magpie's advertised decision endpoints. */
+function decisionApiFor(endpoints) {
+	const list = Array.isArray(endpoints) ? endpoints : [];
+	if (list.includes("/v1/decisions")) return "openai-decisions";
+	if (list.includes("/v1/systemone")) return "system-one";
+	return "openai-decisions";
+}
+
 // MusePi's effort vocabulary, ascending: the ladder its thinking picker walks.
 const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** Gemini 1.x / 2.x use thinkingBudget (`budget`); Gemini 3+ use thinkingLevel (`google-level`). */
+function geminiThinkingMode(id) {
+	const tail = String(id ?? "").toLowerCase().split("/").pop() ?? "";
+	if (tail.startsWith("gemini-1") || tail.startsWith("gemini-2")) return "budget";
+	return "google-level";
+}
 
 /**
  * Magpie's effort ladder as MusePi's thinking config, when it is safe to state
@@ -79,21 +105,18 @@ const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];
  * id to its adaptive / budget-effort variant; pinning `mode` here would
  * overrule that, so an Anthropic model keeps its `reasoning` flag alone.
  */
-function thinkingFor(api, efforts) {
+function thinkingFor(api, id, efforts) {
 	const known = EFFORTS.filter(effort => Array.isArray(efforts) && efforts.includes(effort));
 	if (known.length === 0 || api === "anthropic-messages") return undefined;
-	return { mode: "effort", efforts: known };
+	const mode = api === "google-generative-ai" ? geminiThinkingMode(id) : "effort";
+	return { mode, efforts: known };
 }
 
 /**
- * MusePi's own models, for the row's picker: every model its own `models.yml`
- * declares under a provider other than magpie. A pick here is a direct one —
- * MusePi asks that provider with its own key — so each entry names the
- * provider as its vendor (`label` when the file gives one, else its id).
- *
- * The file is all a plugin sees, so MusePi's bundled providers (a signed-in
- * Anthropic, Copilot, …) are not listed; a model MusePi is on that no provider
- * here declares is carried as the current value all the same.
+ * MusePi's own models, for the row's picker: every chat model its own
+ * `models.yml` declares under a provider other than magpie. Non-chat models
+ * (`kind`: image/video/decision or their wire APIs) are skipped so they are
+ * not offered as conversation models.
  */
 export function own({ config, model }) {
 	const providers = config?.providers;
@@ -103,9 +126,13 @@ export function own({ config, model }) {
 			if (provider === "magpie") continue;
 			const vendor =
 				typeof entry?.label === "string" && entry.label.trim() ? entry.label.trim() : provider;
+			const providerApi = typeof entry?.api === "string" ? entry.api : undefined;
 			for (const m of Array.isArray(entry?.models) ? entry.models : []) {
 				const id = typeof m?.id === "string" ? m.id.trim() : "";
 				if (!id) continue;
+				const kind = typeof m?.kind === "string" ? m.kind : undefined;
+				const api = typeof m?.api === "string" ? m.api : providerApi;
+				if ((kind && NON_CHAT_KINDS.has(kind)) || (api && NON_CHAT_APIS.has(api))) continue;
 				out.push({ value: `${provider}/${id}`, model: id, direct: vendor });
 			}
 		}
@@ -122,7 +149,7 @@ export function own({ config, model }) {
 	return out;
 }
 
-export function connect({ gateway, models }) {
+export function connect({ gateway, models, decisionModels, imageModels, videoModels }) {
 	// Prompt caching lives on the upstream that holds the prefix, and magpie
 	// load-balances across them. It pins a conversation by the client's
 	// session id in a header, and reads `x-session-affinity` on every route
@@ -133,12 +160,18 @@ export function connect({ gateway, models }) {
 	// Without it magpie falls back to a hash of how the conversation opens,
 	// and every turn can land on a different upstream while a prefix cache
 	// that works reads as a near-zero hit rate.
+	const rootUrl = String(gateway.url ?? "").replace(/\/+$/, "");
 	const provider = {
 		baseUrl: gateway.url,
 		apiKey: gateway.key,
+		headers: { "User-Agent": "musepi" },
 		compat: { promptCacheSessionHeader: "x-session-affinity" },
 	};
-	const list = (models ?? []).map(model => {
+	const seenIds = new Set();
+	const list = [];
+	for (const model of models ?? []) {
+		if (!model?.id || seenIds.has(model.id)) continue;
+		seenIds.add(model.id);
 		const entry = { id: model.id, name: model.name ?? model.id };
 		if (model.context) entry.contextWindow = model.context;
 		if (model.output) entry.maxTokens = model.output;
@@ -146,10 +179,12 @@ export function connect({ gateway, models }) {
 		// Responses is served at the gateway's /v1 only; MusePi appends
 		// /responses to the base URL, so this model needs the /v1 base.
 		if (entry.api === "openai-responses" && gateway.v1) entry.baseUrl = gateway.v1;
+		// Native Gemini route is served at the gateway's /v1beta.
+		if (entry.api === "google-generative-ai" && rootUrl) entry.baseUrl = `${rootUrl}/v1beta`;
 		// MusePi guesses vision from the model id when this is left out; magpie
 		// knows which of its models take an image.
 		if (model.images === true) entry.input = ["text", "image"];
-		const thinking = thinkingFor(entry.api, model.efforts);
+		const thinking = thinkingFor(entry.api, model.id, model.efforts);
 		if (thinking) {
 			entry.reasoning = true;
 			entry.thinking = thinking;
@@ -157,8 +192,45 @@ export function connect({ gateway, models }) {
 			entry.reasoning = true;
 		}
 		if (model.pricing) entry.cost = toCost(model.pricing);
-		return entry;
-	});
+		list.push(entry);
+	}
+	for (const decider of decisionModels ?? []) {
+		if (!decider?.id || seenIds.has(decider.id)) continue;
+		seenIds.add(decider.id);
+		const entry = {
+			id: decider.id,
+			name: decider.name ?? decider.id,
+			kind: "decision",
+			api: decisionApiFor(decider.endpoints),
+		};
+		if (gateway.v1) entry.baseUrl = gateway.v1;
+		list.push(entry);
+	}
+	for (const img of imageModels ?? []) {
+		if (!img?.id || seenIds.has(img.id)) continue;
+		seenIds.add(img.id);
+		const entry = {
+			id: img.id,
+			name: img.name ?? img.id,
+			kind: "image",
+			api: "openai-images",
+		};
+		if (gateway.v1) entry.baseUrl = gateway.v1;
+		if (img.images === true) entry.input = ["text", "image"];
+		list.push(entry);
+	}
+	for (const vid of videoModels ?? []) {
+		if (!vid?.id || seenIds.has(vid.id)) continue;
+		seenIds.add(vid.id);
+		const entry = {
+			id: vid.id,
+			name: vid.name ?? vid.id,
+			kind: "video",
+			api: "openai-videos",
+		};
+		if (gateway.v1) entry.baseUrl = gateway.v1;
+		list.push(entry);
+	}
 	// An empty list would leave MusePi a provider with no models at all, which
 	// hides a real failure behind a selector that looks wired.
 	if (list.length > 0) provider.models = list;

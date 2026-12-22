@@ -72,3 +72,12 @@ test("the notice says what to do next and nothing more", () => {
 test("the row offers magpie's thinking level", () => {
 	assert.equal(agent.effort, true);
 });
+
+test("agent declares MusePi's library paths for instructions, MCP, and skills", () => {
+	assert.deepEqual(agent.library, {
+		instructions: "~/.musepi/agent/AGENTS.md",
+		mcp: "~/.musepi/agent/mcp.json",
+		mcpFormat: "omp",
+		skills: "~/.musepi/agent/skills",
+	});
+});

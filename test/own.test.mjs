@@ -61,3 +61,22 @@ test("no providers file means no options", () => {
 	assert.deepEqual(own({ config: {}, model: "" }), []);
 	assert.deepEqual(own({ config: undefined, model: "" }), []);
 });
+
+test("non-chat models (image, video, decision) are excluded from own chat model options", () => {
+	const mixed = {
+		providers: {
+			custom: {
+				models: [
+					{ id: "chat-ok", kind: "chat", api: "openai-completions" },
+					{ id: "img-skip", kind: "image", api: "openai-images" },
+					{ id: "vid-skip", api: "openai-videos" },
+					{ id: "dec-skip", kind: "decision", api: "openai-decisions" },
+					{ id: "sys-skip", api: "system-one" },
+				],
+			},
+		},
+	};
+	assert.deepEqual(own({ config: mixed, model: "" }), [
+		{ value: "custom/chat-ok", model: "chat-ok", direct: "custom" },
+	]);
+});

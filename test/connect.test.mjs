@@ -163,3 +163,85 @@ test("a catalog ref keeps the nested id MusePi will match against", () => {
 	assert.equal(ref.slice(0, slash), "magpie");
 	assert.equal(ref.slice(slash + 1), writtenId);
 });
+
+test("the provider identifies MusePi via User-Agent header", () => {
+	const out = connect({ gateway, models: [] });
+	assert.deepEqual(out["providers.magpie"].headers, { "User-Agent": "musepi" });
+});
+
+test("Gemini models route to google-generative-ai at /v1beta with version-aware thinking mode", () => {
+	const models = connect({
+		gateway,
+		models: [
+			{
+				id: "google/gemini-3-flash",
+				native_endpoints: ["/v1beta/models/{model}:generateContent", "/v1/messages"],
+				efforts: ["low", "high"],
+			},
+			{
+				id: "google/gemini-2.5-pro",
+				native_endpoints: ["/v1beta/models/{model}:generateContent"],
+				efforts: ["medium", "high"],
+			},
+		],
+	})["providers.magpie"].models;
+	assert.equal(models[0].api, "google-generative-ai");
+	assert.equal(models[0].baseUrl, `${gateway.url}/v1beta`);
+	assert.deepEqual(models[0].thinking, { mode: "google-level", efforts: ["low", "high"] });
+	assert.equal(models[1].api, "google-generative-ai");
+	assert.equal(models[1].baseUrl, `${gateway.url}/v1beta`);
+	assert.deepEqual(models[1].thinking, { mode: "budget", efforts: ["medium", "high"] });
+});
+
+test("decisionModels are written with kind decision and protocol selection", () => {
+	const models = connect({
+		gateway,
+		models: [{ id: "shared/id", name: "Chat Shared" }],
+		decisionModels: [
+			{ id: "shared/id", name: "Duplicate Should Skip", endpoints: ["/v1/decisions"] },
+			{ id: "decider/fast", name: "Fast Decider", endpoints: ["/v1/systemone", "/v1/decisions"] },
+			{ id: "decider/sys1", name: "System One Only", endpoints: ["/v1/systemone"] },
+		],
+	})["providers.magpie"].models;
+	assert.equal(models.length, 3);
+	assert.deepEqual(models[1], {
+		id: "decider/fast",
+		name: "Fast Decider",
+		kind: "decision",
+		api: "openai-decisions",
+		baseUrl: gateway.v1,
+	});
+	assert.deepEqual(models[2], {
+		id: "decider/sys1",
+		name: "System One Only",
+		kind: "decision",
+		api: "system-one",
+		baseUrl: gateway.v1,
+	});
+});
+
+test("imageModels and videoModels are written into models.yml with matching kind and api", () => {
+	const models = connect({
+		gateway,
+		models: [],
+		imageModels: [{ id: "img/flux", name: "Flux", images: true }],
+		videoModels: [{ id: "vid/sora", name: "Sora" }],
+	})["providers.magpie"].models;
+	assert.deepEqual(models, [
+		{
+			id: "img/flux",
+			name: "Flux",
+			kind: "image",
+			api: "openai-images",
+			baseUrl: gateway.v1,
+			input: ["text", "image"],
+		},
+		{
+			id: "vid/sora",
+			name: "Sora",
+			kind: "video",
+			api: "openai-videos",
+			baseUrl: gateway.v1,
+		},
+	]);
+});
